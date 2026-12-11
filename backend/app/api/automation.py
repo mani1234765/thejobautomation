@@ -60,6 +60,9 @@ _ALLOWED_FILTERS = {
         "experience_levels",
         "employment_types",
         "title_keywords",
+        "skills",
+        "skill_tiers",
+        "strict_unknown",
     },
     "preparation": {"min_score", "max_per_run"},
 }
@@ -89,6 +92,13 @@ def _clean_filters(kind: str, filters: dict[str, Any]) -> dict[str, Any]:
                 out[k] = jf.choices(k, out[k])
             except jf.InvalidFilter as exc:
                 raise HTTPException(400, str(exc)) from exc
+    if "strict_unknown" in out and not isinstance(out["strict_unknown"], bool):
+        raise HTTPException(400, "strict_unknown must be true or false.")
+    if "skills" in out:
+        try:
+            out["skills"] = jf.skill_names(out["skills"])
+        except jf.InvalidFilter as exc:
+            raise HTTPException(400, str(exc)) from exc
     for k in _TEXT_FILTERS:
         if k in out:
             v = [out[k]] if isinstance(out[k], str) else out[k]

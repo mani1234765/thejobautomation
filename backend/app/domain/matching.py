@@ -43,7 +43,9 @@ from app.domain.salary_policy import SalaryFacts, SalaryPolicy
 # .4: salary extraction (periods never assumed) and structured-vs-description conflicts
 # .5: section-aware skills (mandatory / preferred / mentioned), seven employment types, preferred vs mandatory
 #     experience, work-arrangement negation, apprenticeship pay judged by its stated kind (M3)
-SCORING_VERSION = "2026.11.5"
+# .6: work arrangement (remote on set weekdays is hybrid, "hybrid remote", stated choices stay unknown), base pay
+#     never taken from a bonus or allowance, one remote/location rule (M5)
+SCORING_VERSION = "2026.11.6"
 MENTIONED_BONUS = 3
 NEUTRAL = 50.0
 WEIGHTS = {"skills": 45, "experience": 20, "role": 15, "location": 10, "level": 5, "employment": 5}

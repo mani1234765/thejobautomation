@@ -117,6 +117,58 @@ _PERIOD_AFTER = re.compile(
 _PERIOD_BEFORE = re.compile(
     r"\b(?P<w>monthly|yearly|annual|annually|hourly|per month|per annum|per year)\b[^.\n]{0,25}$", re.I
 )
+# "₹6,00,000 - ₹9,00,000, paid per annum": the period stated after the figure, with the payment wording.
+_PERIOD_PAID = re.compile(
+    r"^\s*,?\s*(?:(?:which is|that is|to be)\s+)?(?:paid|payable|disbursed)\s+"
+    r"(?P<w>monthly|yearly|annually|hourly|per month|per annum|per year|per hour|a month|a year)\b",
+    re.I,
+)
+# Pay that isn't base pay, recognised only from the words that name the figure itself ("Joining bonus of ₹50,000",
+# "$10,000 signing bonus", "₹5,000 monthly travel allowance"). A job title, team or industry elsewhere in the
+# sentence ("Insurance Advisor — Salary ₹3 LPA", "₹10 LPA for the insurance team") never disqualifies a salary.
+# A plain "allowance" is how many listings name a stipend, so only an allowance for a stated purpose is set aside.
+_ALLOWANCE_PURPOSE = (
+    r"(?:travel|internet|broadband|meal|food|lunch|housing|house rent|rent|hra|medical|health|fuel|transport|"
+    r"conveyance|commute|mobile|phone|shift|night shift|special|learning|education|training|books?|wellness|gym|"
+    r"equipment|home office|wfh|work from home|relocation|dearness|uniform|laundry|joining)"
+)
+# Words that make "equity", "stock", "insurance" or "commission" a team, role, industry or adjective ("commission-based").
+_NOT_PAY_SENSE = (
+    r"(?![- ](?:research|analysts?|team|roles?|sales|advisors?|agents?|domain|markets?|company|firm|sector|"
+    r"industry|department|desk|trading|broking|underwrit\w*|claims?|operations|products?|business|based)\b)"
+)
+# Words that always name supplemental pay, whatever links them to the figure ("Joining bonus: ₹50,000").
+_SUPPLEMENT = (
+    r"(?:bonus(?:es)?|incentives?|commissions?|reimburse\w*|esops?|stock\s+options?|rsus?|perks?|vouchers?|"
+    r"(?:(?:health|medical|life)\s+insurance|insurance\s+cover)(?:\s+cover(?:age)?)?|"
+    rf"relocation(?:\s+(?:assistance|support|package|allowance))?|{_ALLOWANCE_PURPOSE}\s+allowances?)"
+)
+# Words that can also be a team, role or industry ("Insurance - ₹3 LPA", "Equity – ₹6 LPA"). They name the
+# figure only when a word links them to it ("equity worth ₹10 lakh", "$20,000 in equity"); after a bare dash or
+# colon the figure is kept as pay, and pay read from a description is reviewed, never treated as undisclosed.
+_LABEL = r"(?:insurance|equity|stock|cover(?:age)?)" + _NOT_PAY_SENSE
+_LINK = r"(?:of|worth|up\s+to|upto|amounting\s+to|totall?ing|is|are|will\s+be|valued\s+at|equal\s+to)"
+_CONNECT = (
+    r"(?:\s*(?:of|worth|up\s+to|upto|amounting\s+to|totall?ing|is|are|will\s+be|valued\s+at|equal\s+to|"
+    r"around|about|approx\.?|approximately|:|=|-|–|—|\())*\s*"
+)
+_HEDGE = r"(?:\s*(?:around|about|approx\.?|approximately|:|=|-|–|—|\())*\s*"
+# "Joining bonus of ₹50,000", "Equity worth ₹10 lakh": the words just before the figure name it.
+_SUPPLEMENT_BEFORE = re.compile(
+    rf"\b(?:{_SUPPLEMENT}{_NOT_PAY_SENSE}{_CONNECT}|{_LABEL}{_HEDGE}(?:\s*{_LINK}\b{_HEDGE})+)$", re.I
+)
+# "$10,000 signing bonus", "₹5,000 monthly travel allowance", "₹50,000 in incentives", "$20,000 in equity".
+_SUPPLEMENT_AFTER = re.compile(
+    r"^\s*(?:(?:per|a|an|/)\s*(?:month|year|annum)\s+)?(?:(?:as|in)\s+(?:an?\s+)?)?"
+    r"(?:(?:an?|one[- ]time|monthly|annual|yearly|quarterly|joining|signing|sign[- ]on|retention|referral|"
+    rf"performance|{_ALLOWANCE_PURPOSE})[\s-]+){{0,3}}(?:{_SUPPLEMENT}{_NOT_PAY_SENSE}|(?:in|as)\s+{_LABEL})",
+    re.I,
+)
+# "Annual allowance of ₹25,000 for learning": a plain allowance whose purpose follows the figure.
+_ALLOWANCE_BEFORE = re.compile(rf"\ballowances?{_CONNECT}$", re.I)
+_PURPOSE_AFTER = re.compile(
+    rf"^\s*(?:(?:per|a|an|/)\s*(?:month|year|annum)\s+)?(?:for|towards?)\s+{_ALLOWANCE_PURPOSE}\b", re.I
+)
 _PAY_WORDS = re.compile(
     r"\b(salary|salaries|stipend|ctc|compensation|pay|wage|wages|remuneration|package|rate|base)\b", re.I
 )
@@ -136,6 +188,9 @@ _WORD_PERIOD = {
     "hour": "hour",
     "hr": "hour",
     "hourly": "hour",
+    "per hour": "hour",
+    "a month": "month",
+    "a year": "year",
 }
 # Plausible pay, by period, in the listed currency (the bound is generous; it only rejects company figures).
 _MAX_PLAUSIBLE = {"year": 5e7, "month": 5e6, "hour": 1e5, None: 5e7}
@@ -158,11 +213,30 @@ def _period(text: str, start: int, end: int, unit: str | None) -> str | None:
             return "year"
         if m.group("pm"):
             return "month"
+    if paid := _PERIOD_PAID.match(text[end : end + 40]):
+        return _WORD_PERIOD[paid.group("w").lower()]
     b = _PERIOD_BEFORE.search(text[max(0, start - 40) : start])
     return _WORD_PERIOD.get(b.group("w").lower()) if b else None
 
 
+def _is_base_pay(text: str, start: int, end: int) -> bool:
+    """False only when the words naming this figure make it supplemental pay: a bonus, incentive, commission,
+    equity, insurance cover or an allowance for a stated purpose. Anything else stays a pay figure (one found only
+    in the description is "advertised", so an unclear one still goes to review rather than reading as undisclosed)."""
+    before, after = text[max(0, start - 60) : start], text[end : end + 60]
+    if _SUPPLEMENT_BEFORE.search(before) or _SUPPLEMENT_AFTER.match(after):
+        return False
+    return not (_ALLOWANCE_BEFORE.search(before) and _PURPOSE_AFTER.match(after))
+
+
 def _candidate(text: str, m: re.Match[str]) -> SalaryParse | None:
+    found = _figure(text, m)
+    return found[0] if found and found[1] else None
+
+
+def _figure(text: str, m: re.Match[str]) -> tuple[SalaryParse, bool] | None:
+    """A pay figure and whether it is base pay (False: supplemental pay, see _is_base_pay), or None when the
+    amount isn't pay at all."""
     u1, u2 = (m.group("u1") or "").lower(), (m.group("u2") or "").lower()
     if u1 in _BIG or u2 in _BIG:
         return None
@@ -207,7 +281,8 @@ def _candidate(text: str, m: re.Match[str]) -> SalaryParse | None:
     currency = fx.identify(marker) if marker else ("INR" if indian_unit else None)
     if marker and currency is None and marker.strip() in fx.AMBIGUOUS:
         currency = "$"
-    return SalaryParse(lo, hi, currency, period, m.group(0).strip())
+    # A bonus or allowance is never read as the salary, nor compared with it.
+    return SalaryParse(lo, hi, currency, period, m.group(0).strip()), _is_base_pay(text, m.start(), m.end())
 
 
 def find_salaries(text: str) -> list[SalaryParse]:
@@ -216,6 +291,16 @@ def find_salaries(text: str) -> list[SalaryParse]:
     for m in _AMOUNT.finditer(text or ""):
         if m.group("n1") and (c := _candidate(text, m)) is not None:
             out.append(c)
+    return out
+
+
+def find_supplemental_pay(text: str) -> list[SalaryParse]:
+    """Supplemental pay figures (bonus, commission, allowance …) that would otherwise have been read as pay, in order.
+    They are never the salary, but a listing stating only these still has its pay reviewed."""
+    out: list[SalaryParse] = []
+    for m in _AMOUNT.finditer(text or ""):
+        if m.group("n1") and (f := _figure(text, m)) is not None and not f[1]:
+            out.append(f[0])
     return out
 
 
@@ -743,6 +828,8 @@ _MODE_CUES = tuple(
         ),
         (
             "hybrid",
+            # "hybrid remote role", "Remote (Hybrid)": a hybrid arrangement, not a choice between two
+            r"\bhybrid[- ](?:remote|wfh|work from home)\b|\bremote\s*\(\s*hybrid\s*\)|"
             r"\bhybrid\b|\b[1-4] days? (?:a |per |/ ?)?(?:week )?(?:(?:in|at|from) (?:the |our )?office|wfo|work from office)\b|"
             # "onsite from our New York office three or more days per week": office days of a hybrid schedule
             r"\b(?:one|two|three|four|[1-4])(?: or more| to (?:two|three|four|[2-4]))? days? (?:a|per|/|each) ?week\b"
@@ -776,11 +863,16 @@ _ROLE_LEVEL = re.compile(
     re.I,
 )
 # Remote work on set days ("WFH allowed on Fridays", "remote 2 days a week") describes a hybrid schedule …
+# A weekday range ("remote, Monday to Friday") is a full working week, not set remote days.
+_WEEKDAY = r"(?:mon|tues|wednes|thurs|fri)days?"
+_NOT_A_RANGE = r"(?!\s*(?:to|through|thru|till|until|-|–|—)\s*(?:mon|tue|wed|thu|fri|sat|sun))"
 _PART_TIME_REMOTE = re.compile(
-    r"^[\w\s']{0,15}?\b(?:on (?:mondays?|tuesdays?|wednesdays?|thursdays?|fridays?)|[1-4] days?|"
+    rf"^[\w\s']{{0,15}}?\b(?:(?:on )?{_WEEKDAY}\b{_NOT_A_RANGE}|[1-4] days?|"
     r"(?:one|two|three|four) days?|once a week|twice a week|some days|flexib\w*)\b",
     re.I,
 )
+# … also when the day comes first ("Fridays are WFH", "Friday remote").
+_PART_TIME_REMOTE_BEFORE = re.compile(rf"\b{_WEEKDAY}\s+(?:(?:are|is)\s+)?(?:an?\s+)?$", re.I)
 # … while occasional remote work ("occasional remote days", "WFH occasionally") doesn't change where the role is.
 _OCCASIONAL = re.compile(r"\b(?:occasional(?:ly)?|from time to time|now and then|ad[- ]hoc|when needed)\b", re.I)
 _MODE_NEGATED = re.compile(r"(?:\b(?:not|isn't|aren't|no|never|cannot|can't|won't)\b[\w\s'-]{0,15}|\bnon[- ]?)$", re.I)
@@ -847,6 +939,7 @@ class WorkArrangement:
     evidence: str | None = None
     region: str | None = None  # where a remote role may be done from ("India", "EMEA"); informational only
     region_evidence: str | None = None
+    note: str | None = None  # why it is unknown, when the listing states more than one arrangement
 
 
 def _regions(found: str) -> str:
@@ -864,6 +957,7 @@ def work_arrangement(location: str | None, text: str = "", segs: list[Segment] |
     nothing describes the role itself. Statements about the role beat the location field, which beats generic
     wording. Equally strong statements that disagree leave it unknown."""
     statements: list[tuple[float, str, str]] = []  # (strength, mode, quote); quote identifies the sentence
+    partial_quotes: set[str] = set()  # sentences giving remote work on set days ("WFH on Fridays"): hybrid
     negated: set[str] = set()
     sources: list[tuple[str, float, bool]] = []  # (sentence, base strength, is_location)
     if location:
@@ -905,20 +999,35 @@ def work_arrangement(location: str | None, text: str = "", segs: list[Segment] |
                 or _OCCASIONAL.search(sentence[m.end() : m.end() + 25])
             ):
                 continue  # "Occasional remote work is possible": not this role's arrangement
-            if mode == "remote" and _PART_TIME_REMOTE.match(after):
+            partial = mode == "remote" and bool(
+                _PART_TIME_REMOTE.match(after)
+                or _PART_TIME_REMOTE_BEFORE.search(sentence[max(0, m.start() - 25) : m.start()])
+            )
+            if partial:
                 md = "hybrid"
             quote = f"Location: “{sentence}”" if is_location else _quote(sentence)
             statements.append((st, md, quote))
+            if partial:
+                partial_quotes.add(quote)
     statements = [s for s in statements if s[1] not in negated]
     out = WorkArrangement()
     if statements:
         top = max(s[0] for s in statements)
         modes = {s[1] for s in statements if s[0] == top}
         same_sentence = len({s[2] for s in statements if s[0] == top}) == 1
-        if modes == {"hybrid", "onsite"} and same_sentence:
-            modes = {"hybrid"}  # "Hybrid: Tue–Thu in office" names the office days of a hybrid schedule
+        partial = any(s[0] == top and s[1] == "hybrid" and s[2] in partial_quotes for s in statements)
+        if modes == {"hybrid", "onsite"} and (same_sentence or partial):
+            # "Hybrid: Tue–Thu in office" names the office days of a hybrid schedule; "This role is in office;
+            # work from home on Fridays" describes one: an office role with set remote days is hybrid.
+            modes = {"hybrid"}
         if len(modes) == 1:
             out.mode = modes.pop()
+            out.evidence = next(s[2] for s in statements if s[0] == top and s[1] == out.mode)
+        else:
+            # A choice ("Remote or hybrid") or a contradiction: one mode can't be stored, so it stays unknown,
+            # with the wording kept so the job page can say why.
+            stated = ", ".join(sorted(modes, key=["remote", "hybrid", "onsite"].index))
+            out.note = f"The listing states more than one arrangement ({stated})."
             out.evidence = next(s[2] for s in statements if s[0] == top)
     if out.mode == "remote":
         for sentence, _, is_location in sources:

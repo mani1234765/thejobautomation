@@ -2,22 +2,26 @@
 
 import { ChevronRight, Pause, Play, Plus, Radar, Sparkles, Square, Trash2, Workflow, Zap } from "lucide-react";
 import { useState } from "react";
+import { SkillsFilter } from "@/components/jobs/skills-filter";
 import { Button } from "@/components/ui/button";
-import { ChipGroup, TagInput } from "@/components/ui/controls";
+import { Checkbox, ChipGroup, TagInput } from "@/components/ui/controls";
 import { ConfirmDialog, Dialog, DialogContent, Tooltip } from "@/components/ui/overlay";
 import { Badge, Card, CardHeader, Field, Input, NativeSelect } from "@/components/ui/primitives";
 import { Callout, EmptyState, ErrorState, ListSkeleton, PageHeader } from "@/components/ui/states";
 import { api } from "@/lib/api";
 import { cn, EMPLOYMENT_OPTIONS, EXPERIENCE_LEVELS, formatDateTime, relativeTime, WORK_MODE_OPTIONS } from "@/lib/format";
-import { choiceValues, FILTER_CHOICES, unrecognisedFilterValues, type ChoiceFilter } from "@/lib/job-filters";
-import { keys, useAction, useAutomations, useExecutions, useSettings } from "@/lib/queries";
+import { choiceValues, FILTER_CHOICES, resolveSkill, unrecognisedFilterValues, type ChoiceFilter } from "@/lib/job-filters";
+import { keys, useAction, useAutomations, useExecutions, useSettings, useSkillOptions } from "@/lib/queries";
 import type { AutomationConfig, AutomationExecution } from "@/lib/types";
 
 const INTERVALS = [
   { value: 60, label: "Every hour" }, { value: 180, label: "Every 3 hours" }, { value: 360, label: "Every 6 hours" },
   { value: 720, label: "Twice a day" }, { value: 1440, label: "Daily" },
 ];
-const FILTER_LABEL: Record<ChoiceFilter, string> = { employment_types: "Employment types", work_modes: "Work modes", experience_levels: "Experience" };
+const FILTER_LABEL: Record<ChoiceFilter | "skills", string> = {
+  employment_types: "Employment types", work_modes: "Work modes", experience_levels: "Experience", skill_tiers: "Skill matching", skills: "Skills",
+};
+const textList = (v: unknown): string[] => (v == null ? [] : Array.isArray(v) ? v : [v]).map(String);
 const intervalLabel = (m: number) => INTERVALS.find((i) => i.value === m)?.label ?? `Every ${m} min`;
 
 type Draft = { id?: string; name: string; kind: "discovery" | "preparation"; interval_minutes: number; filters: Record<string, unknown> };
@@ -28,10 +32,17 @@ function ConfigDialog({ draft, onClose }: { draft: Draft; onClose: () => void })
   const setF = (k: string, v: unknown) => setD({ ...d, filters: { ...d.filters, [k]: v } });
   // Values saved by an older version or another client that JobPilot doesn't offer; saving removes them.
   const [unrecognised] = useState(() => (draft.kind === "discovery" ? unrecognisedFilterValues(draft.filters) : {}));
+  const skillOptions = useSkillOptions().data;
+  const savedSkills = textList(draft.filters.skills);
+  const unknownSkills = skillOptions ? savedSkills.filter((v) => !resolveSkill(skillOptions, v)) : [];
+  const shownUnrecognised = { ...unrecognised, ...(unknownSkills.length ? { skills: unknownSkills } : {}) };
   const body = () => {
     if (d.kind !== "discovery") return d;
     const filters = { ...d.filters };
     for (const k of Object.keys(FILTER_CHOICES) as ChoiceFilter[]) if (k in filters) filters[k] = choiceValues(filters, k);
+    if ("skills" in filters && skillOptions) {
+      filters.skills = textList(filters.skills).map((v) => resolveSkill(skillOptions, v)).filter((v): v is string => !!v);
+    }
     return { ...d, filters };
   };
   const save = useAction(() => (d.id ? api.put(`/automations/${d.id}`, body()) : api.post("/automations", body())), {
@@ -60,10 +71,21 @@ function ConfigDialog({ draft, onClose }: { draft: Draft; onClose: () => void })
             <Field label="Work modes"><ChipGroup ariaLabel="Work modes" value={choiceValues(f, "work_modes")} onChange={(v) => setF("work_modes", v)} options={WORK_MODE_OPTIONS} /></Field>
             <Field label="Employment types"><ChipGroup ariaLabel="Employment types" value={choiceValues(f, "employment_types")} onChange={(v) => setF("employment_types", v)} options={EMPLOYMENT_OPTIONS} /></Field>
             <Field label="Experience"><ChipGroup ariaLabel="Experience" value={choiceValues(f, "experience_levels")} onChange={(v) => setF("experience_levels", v)} options={EXPERIENCE_LEVELS} /></Field>
-            <p className="text-xs text-fg-muted">Leave a group empty to include every job. Jobs whose listing doesn&apos;t state the work mode, employment type or experience are included, as on Discover Jobs. Jobs outside your eligibility policy are never shortlisted.</p>
-            {Object.keys(unrecognised).length > 0 && (
+            <Field label="Skills" htmlFor="auto-skills" hint="Any of these.">
+              <SkillsFilter id="auto-skills" skills={textList(f.skills).filter((v) => !unknownSkills.includes(v))} tiers={choiceValues(f, "skill_tiers")}
+                onChange={(v, tiers) => setD({ ...d, filters: { ...d.filters, skills: v, skill_tiers: tiers } })} />
+            </Field>
+            <p className="text-xs text-fg-muted">Leave a group empty to include every job. Jobs whose listing doesn&apos;t state the work mode, employment type, experience or any skills are included, as on Discover Jobs. Jobs outside your eligibility policy are never shortlisted.</p>
+            <div>
+              <label htmlFor="auto-strict" className="flex items-center gap-2 text-[13px]">
+                <Checkbox id="auto-strict" checked={f.strict_unknown === true} onCheckedChange={(c) => setF("strict_unknown", c === true)} />
+                Skip jobs that don&apos;t state what this automation filters by
+              </label>
+              <p className="mt-1 text-2xs text-fg-subtle">Off by default. When on, a job is skipped if its listing doesn&apos;t state the work mode, employment type, experience or skills you chose above.</p>
+            </div>
+            {Object.keys(shownUnrecognised).length > 0 && (
               <Callout tone="warning" title="Some saved filter values aren't recognised">
-                <ul className="list-disc pl-4">{Object.entries(unrecognised).map(([k, v]) => <li key={k}>{FILTER_LABEL[k as ChoiceFilter]}: {v!.join(", ")}</li>)}</ul>
+                <ul className="list-disc pl-4">{Object.entries(shownUnrecognised).map(([k, v]) => <li key={k}>{FILTER_LABEL[k as ChoiceFilter | "skills"]}: {v!.join(", ")}</li>)}</ul>
                 <p className="mt-1">Until you save, a group with only unrecognised values matches no jobs. Saving removes them; a group left empty then includes every job.</p>
               </Callout>
             )}

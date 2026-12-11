@@ -82,7 +82,7 @@ class FxContext:
 class Conversion:
     ok: bool
     amount_inr: float | None
-    code: str  # FX_NOT_NEEDED | FX_CONVERTED | FX_NO_TABLE | FX_NO_RATE | FX_STALE
+    code: str  # FX_NOT_NEEDED | FX_CONVERTED | FX_NO_TABLE | FX_NO_RATE | FX_STALE | FX_FUTURE_DATED
     note: str
     rate: float | None = None
 
@@ -94,6 +94,14 @@ def to_inr(amount: float, currency: str, fx: FxContext | None) -> Conversion:
     if table is None:
         return Conversion(False, None, "FX_NO_TABLE", f"No exchange-rate snapshot is configured to convert {currency}.")
     age = (fx.today - table.as_of).days if fx else 0
+    if age < 0:
+        # A snapshot dated in the future is a mistake in the file, not fresh rates: never used.
+        return Conversion(
+            False,
+            None,
+            "FX_FUTURE_DATED",
+            f"The exchange rates ({table.source}) are dated {table.as_of.isoformat()}, after today; they aren't used.",
+        )
     if fx and age > fx.max_age_days:
         return Conversion(
             False,

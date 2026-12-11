@@ -7,6 +7,7 @@ import type {
   AiStatus, Analytics, ApiToken, Application, ApplicationDetail, Approval, AutomationConfig, AutomationExecution,
   ChatMessage, Communication, Conversation, Dashboard, FullProfile, IntegrationInfo, InterviewSession, JobDetail,
   JobPage, JobSource, Me, Notification, ResumeDetail, ResumeReview, ResumeSummary, ResumeVersion, Settings,
+  SkillOption,
 } from "./types";
 
 export const keys = {
@@ -15,6 +16,7 @@ export const keys = {
   settings: ["settings"] as const,
   dashboard: ["dashboard"] as const,
   jobs: (q: object) => ["jobs", q] as const,
+  skillOptions: ["skill-options"] as const,
   job: (id: string) => ["job", id] as const,
   sources: ["job-sources"] as const,
   resumes: ["resumes"] as const,
@@ -51,15 +53,18 @@ export const useAiStatus = () =>
 
 export type JobFilters = {
   q?: string; location?: string; work_modes?: string[]; employment_types?: string[]; experience_levels?: string[];
-  min_salary_lpa?: number; skills?: string[]; posted_within_days?: number; min_score?: number; eligibility?: string;
+  min_salary_lpa?: number; skills?: string[]; skill_tiers?: string[]; strict_unknown?: boolean; posted_within_days?: number; min_score?: number; eligibility?: string;
   state?: string; sort?: string; page?: number; page_size?: number;
 };
-export const useJobs = (filters: JobFilters) =>
+export const useJobs = (filters: JobFilters, enabled = true) =>
   useQuery({
     queryKey: keys.jobs(filters),
     queryFn: () => api.get<JobPage>("/jobs", filters),
     placeholderData: keepPreviousData,
+    enabled,
   });
+export const useSkillOptions = () =>
+  useQuery({ queryKey: keys.skillOptions, queryFn: () => api.get<SkillOption[]>("/jobs/skill-options"), staleTime: Infinity });
 export const useJob = (id: string | null) =>
   useQuery({ queryKey: keys.job(id ?? ""), queryFn: () => api.get<JobDetail>(`/jobs/${id}`), enabled: !!id });
 export const useSources = () => useQuery({ queryKey: keys.sources, queryFn: () => api.get<JobSource[]>("/job-sources") });

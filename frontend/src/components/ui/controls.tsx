@@ -113,13 +113,28 @@ export function ChipGroup<T extends string>({
 
 /** Free-form tag entry: type and press Enter or comma. */
 export function TagInput({
-  value, onChange, placeholder, id, max = 15,
-}: { value: string[]; onChange: (v: string[]) => void; placeholder?: string; id?: string; max?: number }) {
+  value, onChange, placeholder, id, max = 15, accept, suggestions, ariaLabel,
+}: {
+  value: string[]; onChange: (v: string[]) => void; placeholder?: string; id?: string; max?: number;
+  /** Maps a typed value to the tag to add ("js" → "JavaScript"), or null to refuse it (it stays in the box, marked invalid). */
+  accept?: (typed: string) => string | null;
+  suggestions?: readonly string[]; ariaLabel?: string;
+}) {
   const [draft, setDraft] = React.useState("");
+  const [invalid, setInvalid] = React.useState(false);
+  const listId = React.useId();
+  /** Adds the typed value; returns whether the box can be cleared. */
   const add = (raw: string) => {
-    const t = raw.trim().replace(/,$/, "");
-    if (!t || value.some((v) => v.toLowerCase() === t.toLowerCase()) || value.length >= max) return;
-    onChange([...value, t]);
+    const typed = raw.trim().replace(/,$/, "");
+    if (!typed) return true;
+    const t = accept ? accept(typed) : typed;
+    if (t === null) {
+      setInvalid(true);
+      return false;
+    }
+    setInvalid(false);
+    if (!value.some((v) => v.toLowerCase() === t.toLowerCase()) && value.length < max) onChange([...value, t]);
+    return true;
   };
   return (
     <div className="flex min-h-8 flex-wrap items-center gap-1 rounded-md border border-border bg-surface px-1.5 py-1 shadow-sm focus-within:border-accent focus-within:ring-3 focus-within:ring-ring">
@@ -136,27 +151,30 @@ export function TagInput({
         id={id}
         value={draft}
         placeholder={value.length ? "" : placeholder}
+        aria-label={ariaLabel}
+        aria-invalid={invalid || undefined}
+        list={suggestions ? listId : undefined}
         onChange={(e) => {
+          setInvalid(false);
           if (e.target.value.endsWith(",")) {
-            add(e.target.value);
-            setDraft("");
+            if (add(e.target.value)) setDraft("");
+            else setDraft(e.target.value.slice(0, -1));
           } else setDraft(e.target.value);
         }}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             e.preventDefault();
-            add(draft);
-            setDraft("");
+            if (add(draft)) setDraft("");
           } else if (e.key === "Backspace" && !draft && value.length) {
             onChange(value.slice(0, -1));
           }
         }}
         onBlur={() => {
-          add(draft);
-          setDraft("");
+          if (add(draft)) setDraft("");
         }}
-        className="h-6 min-w-24 flex-1 bg-transparent px-1 text-[13px] outline-none placeholder:text-fg-subtle"
+        className={cn("h-6 min-w-24 flex-1 bg-transparent px-1 text-[13px] outline-none placeholder:text-fg-subtle", invalid && "text-danger")}
       />
+      {suggestions && <datalist id={listId}>{suggestions.map((o) => <option key={o} value={o} />)}</datalist>}
     </div>
   );
 }

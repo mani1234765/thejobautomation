@@ -194,6 +194,38 @@ test("job filters offer all seven employment types and survive a reload", async 
   await expect(page).not.toHaveURL(/employment_types/);
 });
 
+test("skills and strict filtering resolve aliases, say what they hide and survive a reload", async () => {
+  // A shared link with an unknown skill still shows jobs: the name is left out and listed.
+  await page.goto("/jobs?skills=Klingon,js");
+  await expect(page.getByText("Not used as filters: Klingon.")).toBeVisible();
+  await expect(page.getByText(/from 1 followed board/)).toBeVisible();
+  await page.getByRole("button", { name: "Dismiss" }).click();
+  await page.goto("/jobs");
+  await page.getByRole("button", { name: /^Filters/ }).click();
+  const skills = page.getByLabel("Skills", { exact: true });
+  await skills.fill("js");
+  await skills.press("Enter");
+  await expect(page.getByRole("button", { name: "Remove JavaScript" })).toBeVisible(); // alias → canonical name
+  await skills.fill("Klingon");
+  await skills.press("Enter");
+  await expect(skills).toHaveAttribute("aria-invalid", "true"); // unknown skills are refused, not sent
+  await skills.fill("");
+  await expect(page.getByText("Off: jobs whose listing doesn't say are kept")).toBeVisible();
+  await page.getByLabel("Hide jobs that don't state what I'm filtering by").check();
+  await expect(page.getByText("Hiding jobs that don't state: skills.")).toBeVisible();
+  await expect(page).toHaveURL(/skills=JavaScript/);
+  await expect(page).toHaveURL(/strict=true/);
+  await axe(page);
+  await page.reload();
+  await page.getByRole("button", { name: /^Filters/ }).click();
+  await expect(page.getByRole("button", { name: "Remove JavaScript" })).toBeVisible();
+  await expect(page.getByLabel("Hide jobs that don't state what I'm filtering by")).toBeChecked();
+  await expect(page.getByText(/from 1 followed board/)).toBeVisible(); // the filtered request succeeded
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Clear", exact: true }).click();
+  await expect(page).not.toHaveURL(/skills=|strict=/);
+});
+
 test("automation filters offer the same seven types and keep saved choices", async () => {
   await page.goto("/automation");
   await page.getByRole("button", { name: "Discovery", exact: true }).click();
@@ -203,6 +235,9 @@ test("automation filters offer the same seven types and keep saved choices", asy
   await types.getByRole("button", { name: "Apprenticeship" }).click();
   await types.getByRole("button", { name: "Temporary" }).click();
   await dialog.getByRole("group", { name: "Experience" }).getByRole("button", { name: "3–5 yrs" }).click();
+  await dialog.getByLabel("Skills", { exact: true }).fill("k8s");
+  await dialog.getByLabel("Skills", { exact: true }).press("Enter");
+  await expect(dialog.getByLabel("Skip jobs that don't state what this automation filters by")).not.toBeChecked(); // opt-in
   await dialog.getByLabel("Name", { exact: true }).fill("E2E discovery");
   await axe(page);
   await dialog.getByRole("button", { name: "Save" }).click();
@@ -213,6 +248,7 @@ test("automation filters offer the same seven types and keep saved choices", asy
   for (const t of ["Apprenticeship", "Temporary"]) await expect(saved.getByRole("button", { name: t })).toHaveAttribute("aria-pressed", "true");
   await expect(saved.getByRole("button", { name: "Full-time" })).toHaveAttribute("aria-pressed", "false");
   await expect(edit.getByRole("group", { name: "Experience" }).getByRole("button", { name: "3–5 yrs" })).toHaveAttribute("aria-pressed", "true");
+  await expect(edit.getByRole("button", { name: "Remove Kubernetes" })).toBeVisible(); // saved as the canonical name
   await expect(edit.getByLabel("Shortlist at score ≥")).toHaveValue("70"); // other settings kept
   await edit.getByRole("button", { name: "Cancel" }).click();
   // Pause it: this journey's account never needs a scheduled run.

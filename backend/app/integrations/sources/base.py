@@ -166,7 +166,7 @@ class NormalizedJob:
         self.seniority = jp.seniority(self.title, self.experience_min)
         wa = jp.work_arrangement(self.location, text, segs)
         if self.work_mode is None:
-            self.work_mode, ev["work_mode"] = wa.mode, wa.evidence
+            self.work_mode, ev["work_mode"] = wa.mode, f"{wa.note} {wa.evidence}" if wa.note else wa.evidence
         if self.work_mode == "remote" and wa.region:
             self.remote_region, ev["remote_region"] = wa.region, wa.region_evidence
         if self.employment_type is None:

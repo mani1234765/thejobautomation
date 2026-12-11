@@ -7,13 +7,14 @@ from dataclasses import asdict, dataclass
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, true, update
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, case, func, or_, select, true, update
+from sqlalchemy.orm import Session, contains_eager, defer
 
 from app.db import utcnow
 from app.domain import fx
 from app.domain import job_filters as jf
 from app.domain import job_parsing as jp
+from app.domain.locations import CITY_ALIASES, canonical_city
 from app.domain.matching import SCORING_VERSION, JobFacts, compute_match
 from app.domain.salary_policy import APPRENTICE_DEFAULTS, SalaryFacts
 from app.integrations.sources.base import FetchResult, NormalizedJob, SourceError, safe_url
@@ -426,7 +427,13 @@ def ensure_matches(db: Session, user: User, job_ids: list[str] | None = None, *,
     q = select(Job).where(visible_jobs_clause(db, user.id))
     if job_ids is not None:
         q = select(Job).where(Job.id.in_(job_ids))
-    existing = {m.job_id: m for m in db.scalars(select(JobMatch).where(JobMatch.user_id == user.id))}
+    # Deciding needs the listing's facts and each stored decision's inputs, not the HTML, the field evidence or the
+    # score breakdown: those load only if a decision is recomputed.
+    q = q.options(defer(Job.description_html), defer(Job.field_evidence))
+    existing = {
+        m.job_id: m
+        for m in db.scalars(select(JobMatch).where(JobMatch.user_id == user.id).options(defer(JobMatch.breakdown)))
+    }
     acted = _acted_job_ids(db, user.id)
     now, n = utcnow(), 0
     for job in db.scalars(q):
@@ -483,7 +490,9 @@ class JobQuery:
     employment_types: list[str] | None = None
     experience_levels: list[str] | None = None
     min_salary_lpa: float | None = None
-    skills: list[str] | None = None
+    skills: list[str] | None = None  # canonical names (validated by job_filters.skill_names)
+    skill_tiers: list[str] | None = None  # where a skill may appear; default required or preferred
+    strict_unknown: bool = False  # hide listings that don't state a filtered fact (opt-in; default keeps them)
     posted_within_days: int | None = None
     min_score: int | None = None
     eligibility: str | None = None
@@ -491,6 +500,92 @@ class JobQuery:
     sort: str = "match"  # match | recent
     page: int = 1
     page_size: int = 25
+
+
+_LIKE_ESCAPE = "\\"
+
+
+def _contains(text: str) -> str:
+    """A LIKE pattern matching `text` literally anywhere: "%", "_" and the escape character typed by the user
+    are escaped, so "100%" or "c_sharp" match those characters rather than acting as wildcards."""
+    escaped = (
+        text.replace(_LIKE_ESCAPE, _LIKE_ESCAPE * 2).replace("%", _LIKE_ESCAPE + "%").replace("_", _LIKE_ESCAPE + "_")
+    )
+    return f"%{escaped}%"
+
+
+# ── Listing filters in SQL ─────────────────────────────────────────────────────────────────────
+# The same rules as domain.job_filters, written as SQL so the database narrows the rows (tests check every clause
+# against its Python rule on PostgreSQL and SQLite). Location (city aliases), skills (JSON lists) and eligibility
+# status stay in Python.
+
+
+def _employment_sql(types: list[str], strict: bool) -> Any:
+    not_intern = Job.is_internship.is_(False)
+    parts = [and_(not_intern, Job.employment_type.in_(types))]
+    if "internship" in types:
+        parts.append(Job.is_internship.is_(True))
+    if not strict:
+        parts.append(and_(not_intern, Job.employment_type.is_(None)))
+    return or_(*parts)
+
+
+def _work_mode_sql(modes: list[str], strict: bool) -> Any:
+    return or_(Job.work_mode.in_(modes), *([] if strict else [Job.work_mode.is_(None)]))
+
+
+def _experience_sql(levels: list[str], strict: bool) -> Any:
+    hi_job = func.coalesce(Job.experience_max, Job.experience_min + 2)
+    parts = [and_(Job.experience_min <= hi, hi_job >= lo) for lo, hi in (jf.EXPERIENCE_LEVELS[lv] for lv in levels)]
+    if "internship" in levels:
+        parts.append(Job.is_internship.is_(True))
+    if not strict:
+        parts.append(Job.experience_min.is_(None))
+    return or_(*parts)
+
+
+def _usable_rates(fxc: fx.FxContext | None) -> dict[str, float]:
+    """Currencies the operator's snapshot can convert right now (fresh, not future-dated), with their rates."""
+    table = fxc.table if fxc else None
+    return {c: r for c, r in (table.rates_to_inr.items() if table else []) if fx.to_inr(1.0, c, fxc).ok}
+
+
+def _pay_sql(min_lpa: float, strict: bool, fxc: fx.FxContext | None) -> Any:
+    annual = case(
+        (Job.salary_period == "month", Job.salary_max * 12), (Job.salary_period == "year", Job.salary_max), else_=None
+    )
+    rates = {c: r for c, r in _usable_rates(fxc).items() if c != "INR"}
+    comparable = case(
+        (Job.salary_currency == "INR", annual),
+        *((Job.salary_currency == c, annual * r) for c, r in rates.items()),
+        else_=None,
+    )
+    meets = comparable >= min_lpa * jf.LAKH
+    return meets if strict else or_(comparable.is_(None), meets)
+
+
+def _location_prefilter_sql(term: str) -> Any:
+    """Narrows rows for a location filter in the database. It keeps every job job_filters.location_ok could keep
+    (the exact rule, with whole-word city aliases, then runs in Python on what is left)."""
+    t = " ".join(term.lower().split())
+    if not t.isascii():
+        # SQL lower() may change only ASCII letters (SQLite always; PostgreSQL in the C locale), so "münchen" could
+        # miss "MÜNCHEN". Such terms are left to the exact rule in Python.
+        return true()
+    loc = func.lower(func.coalesce(Job.location, ""))
+    if t in jf.REMOTE_TERMS:
+        return or_(Job.work_mode == "remote", and_(Job.work_mode.is_(None), loc.like("%remote%")))
+    canon = canonical_city(t)
+    names = {t, canon, *CITY_ALIASES.get(canon, ())}
+    return or_(*(loc.like(_contains(n), escape=_LIKE_ESCAPE) for n in sorted(names) if n))
+
+
+def _sort_sql(db: Session, query: JobQuery) -> list[Any]:
+    when = func.coalesce(Job.posted_at, Job.first_seen_at)
+    # Byte order for the id tie-break, as in Python (PostgreSQL's default collation may order text differently).
+    job_id = Job.id.collate("C") if db.get_bind().dialect.name == "postgresql" else Job.id
+    keys = [when.desc(), job_id.desc()]
+    return keys if query.sort == "recent" else [func.coalesce(JobMatch.score, -1).desc(), *keys]
 
 
 def search(db: Session, user: User, query: JobQuery) -> tuple[list[tuple[Job, JobMatch | None, str | None]], int]:
@@ -506,24 +601,28 @@ def search(db: Session, user: User, query: JobQuery) -> tuple[list[tuple[Job, Jo
         .outerjoin(JobMatch, and_(JobMatch.job_id == Job.id, JobMatch.user_id == user.id))
         .join(Company, Company.id == Job.company_id)
         .where(visible_jobs_clause(db, user.id))
+        # Cards don't show the description or field evidence; the company comes with the row (no query per job).
+        .options(defer(Job.description_html), defer(Job.description_text), defer(Job.field_evidence))
+        .options(contains_eager(Job.company))
     )
     if query.q:
-        like = f"%{query.q.strip().lower()}%"
+        like = _contains(query.q.strip().lower())
         stmt = stmt.where(
             or_(
-                func.lower(Job.title).like(like),
-                Company.normalized_name.like(like),
-                func.lower(Job.department).like(like),
+                func.lower(Job.title).like(like, escape=_LIKE_ESCAPE),
+                Company.normalized_name.like(like, escape=_LIKE_ESCAPE),
+                func.lower(Job.department).like(like, escape=_LIKE_ESCAPE),
             )
         )
     if query.company:
-        stmt = stmt.where(Company.normalized_name.like(f"%{jp.normalize_company(query.company)}%"))
-    if query.location:
-        stmt = stmt.where(func.lower(Job.location).like(f"%{query.location.strip().lower()}%"))
+        stmt = stmt.where(
+            Company.normalized_name.like(_contains(jp.normalize_company(query.company)), escape=_LIKE_ESCAPE)
+        )
     if query.posted_within_days:
-        # A listing without a posting date stays visible ("Not stated"), as for every other filter.
+        # A listing without a posting date stays visible ("Not stated"), as for every other filter, unless strict.
         cutoff = utcnow() - timedelta(days=query.posted_within_days)
-        stmt = stmt.where(or_(Job.posted_at.is_(None), Job.posted_at >= cutoff))
+        recent = Job.posted_at >= cutoff
+        stmt = stmt.where(recent if query.strict_unknown else or_(Job.posted_at.is_(None), recent))
     if query.min_score is not None:
         stmt = stmt.where(JobMatch.score >= query.min_score)
     if query.state == "saved":
@@ -533,21 +632,33 @@ def search(db: Session, user: User, query: JobQuery) -> tuple[list[tuple[Job, Jo
     elif query.state == "active":
         stmt = stmt.where(or_(saved_state.is_(None), saved_state != "dismissed"))
 
-    rows = list(db.execute(stmt).all())
+    strict = query.strict_unknown
+    fxc = fx.current_context() if query.min_salary_lpa is not None else None
     # Listing facts are filtered with the same rules discovery automations use (see domain.job_filters).
+    if query.employment_types:
+        stmt = stmt.where(_employment_sql(query.employment_types, strict))
+    if query.work_modes:
+        stmt = stmt.where(_work_mode_sql(query.work_modes, strict))
+    if query.experience_levels:
+        stmt = stmt.where(_experience_sql(query.experience_levels, strict))
+    if query.min_salary_lpa is not None:
+        stmt = stmt.where(_pay_sql(query.min_salary_lpa, strict, fxc))
+    if query.location and query.location.strip():
+        stmt = stmt.where(_location_prefilter_sql(query.location))
+    start = (query.page - 1) * query.page_size
+    if not ((query.location and query.location.strip()) or query.skills or query.eligibility):
+        # Every filter ran in the database: count, sort and page there, loading only this page's rows.
+        total = db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
+        page = db.execute(stmt.order_by(*_sort_sql(db, query)).limit(query.page_size).offset(start)).all()
+        return [(r[0], r[1], r[2]) for r in page], total
+
+    rows = list(db.execute(stmt).all())
     rows = [
         r
         for r in rows
-        if jf.employment_ok(r[0], query.employment_types or [])
-        and jf.work_mode_ok(r[0], query.work_modes or [])
-        and jf.experience_ok(r[0], query.experience_levels or [])
-        and jf.pay_ok(r[0], query.min_salary_lpa)
+        if jf.location_ok(r[0], [query.location] if query.location else [])
+        and jf.skills_ok(r[0], query.skills or [], query.skill_tiers, strict=strict)
     ]
-    if query.skills:
-        want = {s.lower() for s in query.skills}
-        rows = [
-            r for r in rows if want & {s.lower() for s in (r[0].required_skills or []) + (r[0].preferred_skills or [])}
-        ]
     if query.eligibility:
         rows = [r for r in rows if r[1] and r[1].eligibility.get("status") == query.eligibility]
     # The job id breaks ties, so a page holds the same jobs on every request.
@@ -558,7 +669,6 @@ def search(db: Session, user: User, query: JobQuery) -> tuple[list[tuple[Job, Jo
             key=lambda r: ((r[1].score if r[1] else -1), r[0].posted_at or r[0].first_seen_at, r[0].id), reverse=True
         )
     total = len(rows)
-    start = (query.page - 1) * query.page_size
     return [(r[0], r[1], r[2]) for r in rows[start : start + query.page_size]], total
 
 

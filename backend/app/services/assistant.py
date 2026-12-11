@@ -18,6 +18,7 @@ from app.ai import service as ai
 from app.ai.guards import untrusted
 from app.ai.provider import ToolSpec
 from app.db import utcnow
+from app.domain import job_filters as jf
 from app.domain import taxonomy
 from app.models import AIConversation, AIMessage, Application, Job, JobMatch, Resume, User
 from app.services import jobs as jobs_svc
@@ -50,9 +51,30 @@ TOOLS = [
             "type": "object",
             "additionalProperties": False,
             "properties": {
-                "query": {"type": "string", "description": "Title, company or team keywords"},
-                "location": {"type": "string"},
-                "work_modes": {"type": "array", "items": {"type": "string", "enum": ["remote", "hybrid", "onsite"]}},
+                "query": {"type": "string", "maxLength": 200, "description": "Title, company or team keywords"},
+                "location": {"type": "string", "maxLength": 100},
+                **{
+                    name: {"type": "array", "items": {"type": "string", "enum": list(values)}}
+                    for name, values in jf.CHOICES.items()
+                },
+                "min_salary_lpa": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1000,
+                    "description": "Minimum annual pay in lakh INR. Pay that can't be compared stays included.",
+                },
+                "skills": {
+                    "type": "array",
+                    "maxItems": jf.MAX_SKILLS,
+                    "items": {"type": "string", "maxLength": jf.MAX_SKILL_LENGTH},
+                    "description": "Skill names or common aliases (JS, k8s). By default required or preferred skills.",
+                },
+                "posted_within_days": {"type": "integer", "minimum": 1, "maximum": 365},
+                "strict_unknown": {
+                    "type": "boolean",
+                    "description": "Hide jobs whose listing doesn't state a filtered fact. Off by default; "
+                    "use only when the candidate asks.",
+                },
                 "min_score": {"type": "integer", "minimum": 0, "maximum": 100},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 15},
             },
@@ -86,6 +108,53 @@ TOOLS = [
 ]
 
 
+_TEXT_ARGS = {"query": 200, "location": 100}
+_INT_ARGS = {"posted_within_days": (1, 365), "min_score": (0, 100)}
+
+
+def _assistant_search_query(args: dict[str, Any], limit: Any) -> jobs_svc.JobQuery:
+    """A JobQuery from model-supplied search_jobs arguments. Raises ValueError with a message the model can act on."""
+    unknown = (
+        set(args) - set(_TEXT_ARGS) - set(_INT_ARGS) - set(jf.CHOICES) - {"min_salary_lpa", "skills", "strict_unknown"}
+    )
+    if unknown:
+        raise ValueError(f"Unknown argument(s): {', '.join(sorted(unknown))}.")
+    for name, longest in _TEXT_ARGS.items():
+        v = args.get(name)
+        if v is not None and (not isinstance(v, str) or len(v) > longest):
+            raise ValueError(f"{name} must be text of at most {longest} characters.")
+    numbers: dict[str, int] = {}
+    for name, (lo, hi) in {**_INT_ARGS, "limit": (1, 15)}.items():
+        v = limit if name == "limit" else args.get(name)
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+            raise ValueError(f"{name} must be a whole number from {lo} to {hi}.")
+        numbers[name] = v
+    pay = args.get("min_salary_lpa")
+    if pay is not None and (isinstance(pay, bool) or not isinstance(pay, int | float) or not 0 <= pay <= 1000):
+        raise ValueError("min_salary_lpa must be a number of lakh INR from 0 to 1000.")
+    strict = args.get("strict_unknown", False)
+    if not isinstance(strict, bool):
+        raise ValueError("strict_unknown must be true or false.")
+    try:
+        picked = {name: jf.choices(name, args.get(name)) for name in jf.CHOICES}
+        skills = jf.skill_names(args.get("skills"))
+    except jf.InvalidFilter as exc:
+        raise ValueError(str(exc)) from None
+    return jobs_svc.JobQuery(
+        q=args.get("query"),
+        location=args.get("location"),
+        **picked,
+        min_salary_lpa=pay,
+        skills=skills,
+        strict_unknown=strict,
+        posted_within_days=numbers.get("posted_within_days"),
+        min_score=numbers.get("min_score"),
+        page_size=numbers.get("limit", 8),
+    )
+
+
 class ToolContext:
     def __init__(self, db: Session, user: User) -> None:
         self.db, self.user = db, user
@@ -108,21 +177,14 @@ class ToolContext:
         fp["skills"] = [{"name": s["name"], "verified": s["verified"], "source": s["source"]} for s in fp["skills"]]
         return fp
 
-    def t_search_jobs(
-        self,
-        query: str | None = None,
-        location: str | None = None,
-        work_modes: list[str] | None = None,
-        min_score: int | None = None,
-        limit: int = 8,
-    ) -> Any:
-        rows, total = jobs_svc.search(
-            self.db,
-            self.user,
-            jobs_svc.JobQuery(
-                q=query, location=location, work_modes=work_modes, min_score=min_score, page_size=min(limit, 15)
-            ),
-        )
+    def t_search_jobs(self, limit: int = 8, **filters: Any) -> Any:
+        # The arguments come from the model: each is checked against the values Search accepts, and a bad one
+        # is reported back instead of being dropped or passed through.
+        try:
+            query = _assistant_search_query(filters, limit)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        rows, total = jobs_svc.search(self.db, self.user, query)
         return {
             "total": total,
             "jobs": [
@@ -131,7 +193,9 @@ class ToolContext:
                     "title": j.title,
                     "company": j.company.name,
                     "location": j.location,
+                    # None means the listing doesn't state it (it was kept by the filters, not matched).
                     "work_mode": j.work_mode,
+                    "employment_type": jf.employment_kind(j),
                     "match_score": m.score if m else None,
                     "eligibility": m.eligibility.get("status") if m else None,
                     "url": j.url,

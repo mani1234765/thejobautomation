@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 
 from app.api.deps import DB, CurrentPrincipal, Principal, get_owned, require_scope
+from app.domain import fx, taxonomy
 from app.domain import job_filters as jf
 from app.integrations.sources.base import SourceError
 from app.models import Application, Job, JobMatch, JobSource, SavedJob
@@ -43,6 +44,11 @@ class JobCard(BaseModel):
     closed: bool
     required_skills: list[str]
     preferred_skills: list[str]
+    # False when JobPilot read no skills from the listing: unknown, not "needs none" (shown as "Not stated").
+    skills_stated: bool = True
+    # Foreign pay converted to annual INR with the operator's current rate snapshot, with the rate, source and date.
+    # None when pay is in INR, or when it can't be converted (then it is never compared).
+    pay_converted: dict[str, Any] | None = None
     match_score: int | None
     eligibility: str | None
     matched_skills: list[str]
@@ -69,6 +75,11 @@ class JobDetail(JobCard):
     experience_preferred_min: float | None = None
     remote_region: str | None = None  # informational only; never used for eligibility
     field_evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+def _converted(job: Job) -> dict[str, Any] | None:
+    c = jf.pay_comparison(job, fx.current_context()) if fx.identify(job.salary_currency) not in (None, "INR") else None
+    return {"annual_inr": round(c.annual_inr), "note": c.note} if c and c.note else None
 
 
 def to_card(job: Job, match: JobMatch | None, saved: str | None, app: Application | None = None) -> JobCard:
@@ -98,6 +109,8 @@ def to_card(job: Job, match: JobMatch | None, saved: str | None, app: Applicatio
         closed=job.closed_at is not None,
         required_skills=job.required_skills or [],
         preferred_skills=job.preferred_skills or [],
+        skills_stated=jf.skills_stated(job),
+        pay_converted=_converted(job),
         match_score=match.score if match else None,
         eligibility=match.eligibility.get("status") if match else None,
         matched_skills=b.get("matched_skills", []),
@@ -128,6 +141,28 @@ def _choice_csv(name: str, v: str | None) -> list[str] | None:
         raise HTTPException(422, str(exc)) from exc
 
 
+def _skills_csv(v: str | None) -> list[str] | None:
+    try:
+        return jf.skill_names(_csv(v)) or None
+    except jf.InvalidFilter as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+class SkillOption(BaseModel):
+    name: str
+    aliases: list[str]
+
+
+@router.get("/jobs/skill-options", response_model=list[SkillOption])
+def skill_options(p: CurrentPrincipal) -> list[SkillOption]:
+    """The skills Discover Jobs and automations can filter by, with the aliases each accepts ("JS" → JavaScript).
+    Listing skills always use these canonical names."""
+    return [
+        SkillOption(name=s.name, aliases=[a for a in s.aliases if taxonomy.canonicalize(a) == s.name])
+        for s in sorted(taxonomy.SKILLS, key=lambda s: s.name.lower())
+    ]
+
+
 @router.get("/jobs", response_model=JobPage)
 def search_jobs(
     db: DB,
@@ -139,7 +174,9 @@ def search_jobs(
     employment_types: str | None = None,
     experience_levels: str | None = None,
     min_salary_lpa: Annotated[float | None, Query(ge=0)] = None,
-    skills: str | None = None,
+    skills: Annotated[str | None, Query(max_length=1000)] = None,
+    skill_tiers: str | None = None,
+    strict_unknown: bool = False,
     posted_within_days: Annotated[int | None, Query(ge=1, le=365)] = None,
     min_score: Annotated[int | None, Query(ge=0, le=100)] = None,
     eligibility: Literal["eligible", "review", "ineligible"] | None = None,
@@ -156,7 +193,9 @@ def search_jobs(
         employment_types=_choice_csv("employment_types", employment_types),
         experience_levels=_choice_csv("experience_levels", experience_levels),
         min_salary_lpa=min_salary_lpa,
-        skills=_csv(skills),
+        skills=_skills_csv(skills),
+        skill_tiers=_choice_csv("skill_tiers", skill_tiers),
+        strict_unknown=strict_unknown,
         posted_within_days=posted_within_days,
         min_score=min_score,
         eligibility=eligibility,

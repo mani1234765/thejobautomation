@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from functools import partial
 from typing import Any
 
 from sqlalchemy import select
@@ -31,6 +32,10 @@ DEFAULT_FILTERS: dict[str, dict[str, Any]] = {
         "experience_levels": [],
         "employment_types": [],
         "title_keywords": [],
+        "skills": [],
+        "skill_tiers": [],
+        # Opt-in per automation: by default a job whose listing doesn't state a filtered fact is included.
+        "strict_unknown": False,
     },
     "preparation": {"min_score": 70, "max_per_run": 3},
 }
@@ -51,8 +56,9 @@ def _listing_filters(f: dict[str, Any], log: ExecutionLog) -> dict[str, list[str
     counts as one value; unrecognised values are logged and ignored. None when a filter was set but none of its
     values is recognised: it then matches no job, as it did before, rather than silently matching every job."""
     out = {}
-    for name in jf.CHOICES:
-        known, unknown = jf.stored_choices(name, f.get(name))
+    for name in (*jf.CHOICES, "skills"):
+        reader = jf.stored_skill_names if name == "skills" else partial(jf.stored_choices, name)
+        known, unknown = reader(f.get(name))
         if unknown:
             log("warn", "filter_values_ignored", filter=name, values=unknown)
         if unknown and not known:
@@ -63,17 +69,15 @@ def _listing_filters(f: dict[str, Any], log: ExecutionLog) -> dict[str, list[str
 
 def _passes(job: Job, f: dict[str, Any], listing: dict[str, list[str]]) -> bool:
     """Same listing rules as job search: an unstated employment type, work mode or experience is included."""
+    strict = f.get("strict_unknown") is True  # anything but an explicit opt-in keeps unstated facts included
     if not (
-        jf.employment_ok(job, listing["employment_types"])
-        and jf.work_mode_ok(job, listing["work_modes"])
-        and jf.experience_ok(job, listing["experience_levels"])
+        jf.employment_ok(job, listing["employment_types"], strict=strict)
+        and jf.work_mode_ok(job, listing["work_modes"], strict=strict)
+        and jf.experience_ok(job, listing["experience_levels"], strict=strict)
+        and jf.location_ok(job, [str(loc) for loc in f.get("locations") or []])
+        and jf.skills_ok(job, listing["skills"], listing["skill_tiers"], strict=strict)
     ):
         return False
-    if f.get("locations"):
-        wanted = [loc.lower() for loc in f["locations"]]
-        remote_ok = job.work_mode == "remote" and "remote" in wanted
-        if not remote_ok and not any(loc in (job.location or "").lower() for loc in wanted):
-            return False
     return not f.get("title_keywords") or any(k.lower() in job.title.lower() for k in f["title_keywords"])
 
 

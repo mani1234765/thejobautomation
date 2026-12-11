@@ -5,20 +5,23 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { MatchExplanation, JobDetailPanel } from "@/components/jobs/job-detail";
+import { SkillsFilter } from "@/components/jobs/skills-filter";
 import { SourcesDialogContent } from "@/components/jobs/sources-dialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox, ChipGroup, Segmented } from "@/components/ui/controls";
 import { Dialog, DialogContent, Popover, PopoverContent, PopoverTrigger, SheetContent, Tooltip } from "@/components/ui/overlay";
 import { Badge, Card, Field, Input, Kbd, NativeSelect } from "@/components/ui/primitives";
 import { ScoreRing } from "@/components/ui/score";
-import { EmptyState, ErrorState, ListSkeleton, PageHeader } from "@/components/ui/states";
+import { Callout, EmptyState, ErrorState, ListSkeleton, PageHeader } from "@/components/ui/states";
 import { api } from "@/lib/api";
 import {
   cn, EMPLOYMENT_LABEL, EMPLOYMENT_OPTIONS, EXPERIENCE_LEVELS, formatExperience, formatSalary, pluralize, relativeTime, STATUS_META,
   WORK_MODE_LABEL, WORK_MODE_OPTIONS,
 } from "@/lib/format";
-import { DEFAULT_JOBS_STATE, jobsStateFromParams, jobsStateToParams, notStatedFacts, type JobsUrlState } from "@/lib/job-filters";
-import { keys, useAction, useJobs, type JobFilters } from "@/lib/queries";
+import {
+  DEFAULT_JOBS_STATE, jobsStateFromParams, jobsStateToParams, notStatedFacts, resolveSkills, strictHides, type JobsUrlState,
+} from "@/lib/job-filters";
+import { keys, useAction, useJobs, useSkillOptions, type JobFilters } from "@/lib/queries";
 import type { JobCard, JobDetail } from "@/lib/types";
 import { useQueries } from "@tanstack/react-query";
 
@@ -133,7 +136,20 @@ function JobsInner() {
   const set = <K extends keyof JobsUrlState>(k: K) => (v: JobsUrlState[K]) =>
     setFilters((prev) => ({ ...prev, [k]: v, page: k === "page" ? (v as number) : 1 })); // any filter change → page 1
   const { q, location, work_modes: workModes, employment_types: types, experience_levels: levels, min_salary: minSalary,
-    posted, min_score: minScore, eligibility, state, sort, page } = f;
+    skills, skill_tiers: skillTiers, strict, posted, min_score: minScore, eligibility, state, sort, page } = f;
+  const hides = strictHides(f);
+  // Skills from a shared link are checked against the skill list before searching: aliases become the canonical
+  // name and names JobPilot doesn't know are left out (and listed), so a bad link never breaks the page.
+  const skillOptions = useSkillOptions();
+  const resolved = useMemo(
+    () => (skillOptions.data ? resolveSkills(skillOptions.data, skills) : { skills, ignored: [] as string[] }),
+    [skillOptions.data, skills],
+  );
+  const [dismissedIgnored, setDismissedIgnored] = useState("");
+  const ignoredSkills = resolved.ignored.join(", ") === dismissedIgnored ? [] : resolved.ignored;
+  const skillsReady = !skills.length || !!skillOptions.data || skillOptions.isError;
+  const sentSkills = resolved.skills;
+  const setSkills = (v: string[], tiers: string[]) => setFilters((prev) => ({ ...prev, skills: v, skill_tiers: tiers, page: 1 }));
   const [setQ, setLocation, setWorkModes, setTypes, setLevels, setMinSalary, setPosted, setMinScore, setEligibility, setState, setSort] = [
     set("q"), set("location"), set("work_modes"), set("employment_types"), set("experience_levels"), set("min_salary"), set("posted"),
     set("min_score"), set("eligibility"), set("state"), set("sort"),
@@ -152,13 +168,14 @@ function JobsInner() {
   }, [f, debouncedQ, debouncedLoc, pathname, router]);
   const filters: JobFilters = useMemo(() => ({
     q: debouncedQ || undefined, location: debouncedLoc || undefined, work_modes: workModes, employment_types: types,
-    experience_levels: levels, min_salary_lpa: minSalary ? Number(minSalary) : undefined,
+    experience_levels: levels, skills: sentSkills, skill_tiers: sentSkills.length ? skillTiers : [], strict_unknown: strict || undefined, min_salary_lpa: minSalary ? Number(minSalary) : undefined,
     posted_within_days: posted ? Number(posted) : undefined, min_score: minScore ? Number(minScore) : undefined,
     eligibility: eligibility || undefined, state, sort, page, page_size: PAGE_SIZE,
-  }), [debouncedQ, debouncedLoc, workModes, types, levels, minSalary, posted, minScore, eligibility, state, sort, page]);
+  }), [debouncedQ, debouncedLoc, workModes, types, levels, sentSkills, skillTiers, strict, minSalary, posted, minScore, eligibility, state, sort, page]);
 
-  const { data, error, refetch, isPending, isFetching } = useJobs(filters);
-  const moreCount = [location, minSalary, posted, minScore, eligibility].filter(Boolean).length + levels.length;
+  const { data, error, refetch, isPending, isFetching } = useJobs(filters, skillsReady);
+  const moreCount = [location, minSalary, posted, minScore, eligibility].filter(Boolean).length + levels.length + skills.length
+    + (strict ? 1 : 0);
   const anyFilter = !!(q || moreCount || workModes.length || types.length);
 
   const setJob = (id: string | null) => {
@@ -207,6 +224,19 @@ function JobsInner() {
               <PopoverContent align="end" className="w-80 space-y-3">
                 <Field label="Location" htmlFor="f-loc"><Input id="f-loc" value={location} onChange={(e) => setLocation(e.target.value)} placeholder="City or country" /></Field>
                 <Field label="Experience"><ChipGroup ariaLabel="Experience" value={levels} onChange={setLevels} options={EXPERIENCE_LEVELS} /></Field>
+                <Field label="Skills" htmlFor="f-skills" hint="Any of these. Listings JobPilot read no skills from stay visible.">
+                  <SkillsFilter id="f-skills" skills={sentSkills} tiers={skillTiers} onChange={setSkills} />
+                </Field>
+                <div>
+                  <label htmlFor="f-strict" className="flex items-center gap-2 text-[13px]">
+                    <Checkbox id="f-strict" checked={strict} onCheckedChange={(c) => set("strict")(c === true)} />
+                    Hide jobs that don&apos;t state what I&apos;m filtering by
+                  </label>
+                  <p className="mt-1 text-2xs text-fg-subtle" aria-live="polite">
+                    {!strict ? "Off: jobs whose listing doesn't say are kept and labelled “Not stated”."
+                      : hides.length ? `Hiding jobs that don't state: ${hides.join(", ")}.` : "No filter is active, so nothing is hidden."}
+                  </p>
+                </div>
                 <div className="grid grid-cols-2 gap-3">
                   <Field label="Min pay (₹ LPA)" htmlFor="f-sal" hint="Undisclosed pay stays visible">
                     <Input id="f-sal" type="number" min={0} value={minSalary} onChange={(e) => setMinSalary(e.target.value)} />
@@ -244,6 +274,12 @@ function JobsInner() {
         </div>
       </div>
 
+      {ignoredSkills.length > 0 && (
+        <Callout tone="warning" className="mb-4" title="Some skills in this link aren't recognised"
+          action={<Button size="sm" variant="ghost" onClick={() => setDismissedIgnored(resolved.ignored.join(", "))}>Dismiss</Button>}>
+          Not used as filters: {ignoredSkills.join(", ")}.
+        </Callout>
+      )}
       <Card className={cn("overflow-hidden transition-opacity", isFetching && !isPending && "opacity-70")}>
         {error ? <ErrorState error={error} onRetry={() => refetch()} /> : isPending ? <ListSkeleton rows={8} /> : data.sources === 0 ? (
           <EmptyState icon={Radar} title="Follow your first company"
@@ -256,7 +292,7 @@ function JobsInner() {
         ) : (
           <ul className="divide-y divide-border">
             {data.items.map((j) => (
-              <JobRow key={j.id} job={j} active={openJob === j.id} selected={compare.includes(j.id)} notStated={notStatedFacts(j, f)}
+              <JobRow key={j.id} job={j} active={openJob === j.id} selected={compare.includes(j.id)} notStated={notStatedFacts(j, f).filter((n) => !strict || n.startsWith("Pay ≈"))}
                 onOpen={() => setJob(j.id)} onToggleCompare={() => toggleCompare(j.id)} />
             ))}
           </ul>

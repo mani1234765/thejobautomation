@@ -238,6 +238,7 @@ function ListingFacts({ job }: { job: JobDetailT }) {
   };
   const facts = [
     job.work_mode && ev.work_mode && { label: WORK_MODE_LABEL[job.work_mode], quote: ev.work_mode },
+    !job.work_mode && ev.work_mode && { label: "Work mode unclear", quote: ev.work_mode },
     job.remote_region && ev.remote_region && { label: `Remote from: ${job.remote_region}`, quote: ev.remote_region },
     job.employment_type && ev.employment_type && { label: EMPLOYMENT_LABEL[job.employment_type] ?? job.employment_type, quote: ev.employment_type },
     !job.employment_type && ev.employment_type && { label: "Employment type unclear", quote: ev.employment_type },

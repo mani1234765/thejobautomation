@@ -6,7 +6,7 @@ and the information that was missing.
 
 | Rule       | Rejects when …                                                     | Needs review when …                                                 |
 |------------|--------------------------------------------------------------------|---------------------------------------------------------------------|
-| SALARY     | verified minimum annual CTC is not strictly above your threshold    | advertised-only pay; unknown currency or period; no fresh FX rate; employer pay field conflicts with the description |
+| SALARY     | verified minimum annual CTC is not strictly above your threshold    | advertised-only pay; only supplemental pay (bonus, allowance …) stated; unknown currency or period; no fresh FX rate; employer pay field conflicts with the description |
 | STIPEND    | verified stipend is below your minimum (internships); a verified or advertised stipend below your apprenticeship minimum | internships: advertised-only; currency unknown; no fresh FX rate |
 | COMPENSATION | never                                                              | an apprenticeship's pay isn't called either a salary or a stipend (or is called both) |
 | SKILLS     | the listing calls ≥2 skills mandatory ("must have" …) and you have none | no overlap with the extracted skills, under half covered, or some mandatory skills missing |
@@ -253,7 +253,36 @@ def _apprenticeship_pay(job: JobFacts, policy: SalaryPolicy, fxc: fx.FxContext |
     return done(d.rule, outcome, d.code, note + d.reason, missing, applied)
 
 
+# Undisclosed pay that the policy accepts. A listing stating only supplemental pay isn't silent about pay, so
+# these are reviewed instead (as M4 did, when it still read such figures as advertised pay).
+_UNDISCLOSED_PASS = (
+    "SAL_UNDISCLOSED",
+    "STIPEND_UNDISCLOSED",
+    "APPRENTICE_STIPEND_UNDISCLOSED",
+    "APPRENTICESHIP_PAY_UNDISCLOSED",
+)
+
+
 def _salary(job: JobFacts, policy: SalaryPolicy, fxc: fx.FxContext | None) -> Check:
+    check = _pay(job, policy, fxc)
+    if check.outcome != "pass" or check.code not in _UNDISCLOSED_PASS:
+        return check
+    supplemental = jp.find_supplemental_pay(job.description)
+    if not supplemental:
+        return check
+    figures = ", ".join(f"“{f.text}”" for f in supplemental[:3])
+    return replace(
+        check,
+        outcome="review",
+        code="SAL_SUPPLEMENTAL_ONLY",
+        explanation=f"The listing states only supplemental pay ({figures}), not the base pay. Supplemental pay is "
+        "never compared with your threshold, so check the base pay yourself.",
+        evidence=[f"“{f.text}”" for f in supplemental[:3]],
+        details={**check.details, "reason_code": "SAL_SUPPLEMENTAL_ONLY"} if check.details else {},
+    )
+
+
+def _pay(job: JobFacts, policy: SalaryPolicy, fxc: fx.FxContext | None) -> Check:
     if job.employment_type == "apprenticeship" and not job.is_internship:
         return _apprenticeship_pay(job, policy, fxc)
     s = job.salary
@@ -565,8 +594,10 @@ def _location(job: JobFacts, cand: CandidateProfile) -> Check:
     def check(outcome: Outcome, code: str, text: str, missing: list[str] | None = None) -> Check:
         return Check("LOCATION", outcome, code, text, evidence, missing or [])
 
-    says_remote = bool(re.search(r"\bremote\b", loc, re.I))
-    if job.work_mode and loc and says_remote != (job.work_mode == "remote"):
+    # A conflict only when the location field itself states an arrangement that differs ("Remote - India" for an
+    # on-site role). A city alone ("Bengaluru" on a remote role) or "Remote (Hybrid)" on a hybrid role is not one.
+    loc_mode = jp.work_arrangement(loc).mode if loc else None
+    if job.work_mode and loc_mode and loc_mode != job.work_mode:
         return check(
             "review", "LOCATION_CONFLICT", f"The location says “{loc}” but the listing describes {job.work_mode} work."
         )

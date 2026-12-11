@@ -213,6 +213,12 @@ export interface Eligibility {
   evaluated_at?: string;
 }
 
+/** A skill Discover Jobs and automations can filter by, with the aliases it accepts ("JS" → JavaScript). */
+export interface SkillOption {
+  name: string;
+  aliases: string[];
+}
+
 export interface JobCard {
   id: string;
   title: string;
@@ -238,6 +244,10 @@ export interface JobCard {
   closed: boolean;
   required_skills: string[];
   preferred_skills: string[];
+  /** False when JobPilot read no skills from the listing: unknown, not "needs none". */
+  skills_stated?: boolean;
+  /** Foreign pay converted to annual INR with the operator's current rate snapshot; the note names the rate, source and date. */
+  pay_converted?: { annual_inr: number; note: string } | null;
   match_score: number | null;
   eligibility: Eligibility["status"] | null;
   matched_skills: string[];

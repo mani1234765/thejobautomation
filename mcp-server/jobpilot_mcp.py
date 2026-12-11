@@ -85,24 +85,52 @@ def _job_summary(j: dict[str, Any]) -> dict[str, Any]:
 
 
 # ── Jobs ───────────────────────────────────────────────────────────────────────────────────────
+# The values JobPilot's job search accepts (backend app/domain/job_filters.py; a backend test keeps them in step).
+EmploymentType = Literal["full_time", "part_time", "contract", "internship", "freelance", "temporary", "apprenticeship"]
+WorkMode = Literal["remote", "hybrid", "onsite"]
+ExperienceLevel = Literal["fresher", "internship", "0-1", "1-2", "2-3", "3-5", "5+"]
+SkillTier = Literal["required", "preferred", "mentioned"]
+
+
 @server.tool(annotations=READ)
 def search_jobs(
     query: Annotated[str | None, Field(description="Title, company or team keywords", max_length=200)] = None,
     location: Annotated[str | None, Field(max_length=100)] = None,
-    work_modes: list[Literal["remote", "hybrid", "onsite"]] | None = None,
+    work_modes: list[WorkMode] | None = None,
+    employment_types: list[EmploymentType] | None = None,
+    experience_levels: list[ExperienceLevel] | None = None,
+    min_salary_lpa: Annotated[float | None, Field(ge=0, le=1000, description=(
+        "Minimum annual pay in lakh INR. Pay JobPilot can't compare (not stated, not INR) stays included."))] = None,
+    skills: Annotated[list[Annotated[str, Field(min_length=1, max_length=60)]] | None, Field(max_length=10, description=(
+        "Skill names or common aliases (JS, k8s). Listings JobPilot read no skills from stay included."))] = None,
+    skill_tiers: Annotated[list[SkillTier] | None, Field(description=(
+        "Where a skill may appear in the listing. Default: required or preferred."))] = None,
+    posted_within_days: Annotated[int | None, Field(ge=1, le=365)] = None,
+    strict_unknown: Annotated[bool, Field(description=(
+        "Hide jobs whose listing doesn't state a filtered fact. Off by default; use only when the user asks."))] = False,
     min_score: Annotated[int | None, Field(ge=0, le=100)] = None,
     limit: Annotated[int, Field(ge=1, le=50)] = 10,
 ) -> dict[str, Any]:
-    """Search jobs from the user's followed job boards, ranked by explainable match score."""
+    """Search jobs from the user's followed job boards, ranked by explainable match score.
+
+    By default, filters keep jobs whose listing doesn't state the filtered fact (shown as null), so missing
+    information doesn't hide a job. With strict_unknown=true, those jobs are hidden for every active filter except
+    location, including pay JobPilot can't compare."""
     params: dict[str, Any] = {"page_size": limit, "sort": "match"}
     if query:
         params["q"] = query
     if location:
         params["location"] = location
-    if work_modes:
-        params["work_modes"] = ",".join(work_modes)
-    if min_score is not None:
-        params["min_score"] = min_score
+    for name, values in (("work_modes", work_modes), ("employment_types", employment_types),
+                         ("experience_levels", experience_levels), ("skills", skills), ("skill_tiers", skill_tiers)):
+        if values:
+            params[name] = ",".join(dict.fromkeys(values))
+    for name, value in (("min_salary_lpa", min_salary_lpa), ("posted_within_days", posted_within_days),
+                        ("min_score", min_score)):
+        if value is not None:
+            params[name] = value
+    if strict_unknown:
+        params["strict_unknown"] = "true"
     page = api.request("GET", "/jobs", params=params)
     return {"total": page["total"], "jobs": [_job_summary(j) for j in page["items"]]}
 
